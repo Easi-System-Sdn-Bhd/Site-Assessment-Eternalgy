@@ -59,3 +59,19 @@ CREATE TABLE IF NOT EXISTS site_assessment.site_visit_photos (
 
 CREATE INDEX IF NOT EXISTS idx_site_visit_photos_visit_id ON site_assessment.site_visit_photos (visit_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_site_visit_photos_visit_category ON site_assessment.site_visit_photos (visit_id, category);
+
+CREATE TABLE IF NOT EXISTS site_assessment.site_visit_reports (
+  id TEXT PRIMARY KEY,
+  visit_id TEXT NOT NULL REFERENCES site_assessment.site_visits(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('internal', 'customer')),
+  file_name TEXT NOT NULL,
+  mime_type TEXT NOT NULL DEFAULT 'application/pdf',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  page_count INTEGER NOT NULL DEFAULT 0,
+  pdf_data BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (visit_id, kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_site_visit_reports_visit_id ON site_assessment.site_visit_reports (visit_id);

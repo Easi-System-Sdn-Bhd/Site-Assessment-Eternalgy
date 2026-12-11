@@ -677,7 +677,7 @@ function drawHomeList(){
   r.slice(0,30).forEach(rec=>{
     const d=rec.data||{},done=normStatus(rec.status)==='complete',div=document.createElement('div');div.className='record';
     const pc=Number(rec.photoCount||0);
-    div.innerHTML=`<h4>${esc(d.customerName||'Unnamed / 未命名客户')}<span class="stage${done?(d.uploadedAt?' done':' warn'):''}">${done?(d.uploadedAt?'Uploaded / 已上传 ✓':'⚠ Not uploaded / 未上传'):'Draft / 草稿'}</span></h4><p>${esc(d.phone||'')}${d.visitDate?' · '+esc(d.visitDate):''}${pc?` · 📷 ${pc}`:''}</p><p>${esc(d.address||'No address / 无地址')}</p><p>Updated / 更新 ${esc(new Date(rec.updatedAt).toLocaleString('en-MY'))}</p><div class="record-actions"><button class="btn-soft">Open / 打开</button><button class="btn-danger">Delete / 删除</button></div>`;
+    div.innerHTML=`<h4>${esc(d.customerName||'Unnamed / 未命名客户')}<span class="stage${done?(d.uploadedAt?' done':' warn'):''}">${done?(d.uploadedAt?'Uploaded / 已上传 ✓':'⚠ Not uploaded / 未上传'):'Draft / 草稿'}</span></h4><p>${esc(d.phone||'')}${d.visitDate?' · '+esc(d.visitDate):''}${pc?` · 📷 ${pc}`:''}</p><p>${esc(d.address||'No address / 无地址')}</p><p>Updated / 更新 ${esc(new Date(rec.updatedAt).toLocaleString('en-MY'))}</p><div class="record-actions"><button class="btn-soft">Open / 打开</button>${rec.hasInternalPdf&&rec.internalPdfUrl?`<a class="btn-soft" style="flex:0 0 auto;text-align:center;text-decoration:none;border-radius:12px;padding:9px 12px;font-weight:800" href="${esc(rec.internalPdfUrl)}" target="_blank" rel="noopener">📄 PDF</a>`:''}<button class="btn-danger">Delete / 删除</button></div>`;
     div.querySelector('.btn-soft').onclick=()=>openRecord(rec);
     div.querySelector('.btn-danger').onclick=async()=>{
       if(!confirm('Delete this record and its photos? / 删除记录及照片？'))return;
@@ -926,6 +926,19 @@ async function buildPdfBlob(onProgress=()=>{}){
 let lastPdf=null;
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}
 function setPdfStatus(html){const el=document.getElementById('pdfStatus');el.classList.toggle('hidden',!html);el.innerHTML=html||''}
+async function uploadPdfReport(kind,blob,name,pages){
+  if(!currentId)throw new Error('No active visit');
+  const res=await fetch('/api/visits/'+encodeURIComponent(currentId)+'/reports/'+encodeURIComponent(kind),{
+    method:'PUT',
+    headers:{'Content-Type':'application/pdf','X-File-Name':encodeURIComponent(name),'X-Page-Count':String(pages||0)},
+    body:blob
+  });
+  const text=await res.text();
+  let data=null;
+  try{data=text?JSON.parse(text):{}}catch{data={error:text}}
+  if(!res.ok)throw new Error(data?.error||`PDF upload failed (${res.status})`);
+  return data
+}
 document.getElementById('generatePdfBtn').onclick=async()=>{
   for(let n=1;n<=4;n++){if(!validateStep(n)){showStep(n);validateStep(n);return}}
   if(!photoComplete()){
@@ -941,8 +954,20 @@ document.getElementById('generatePdfBtn').onclick=async()=>{
     lastPdf=new File([out.blob],out.name,{type:'application/pdf'});
     downloadBlob(out.blob,out.name);
     const share=document.getElementById('sharePdfBtn');share.disabled=!(navigator.canShare&&navigator.canShare({files:[lastPdf]}));
-    showUploadReminder(`✓ <strong>${esc(out.name)}</strong> (${out.pages} pages, ${(out.blob.size/1048576).toFixed(1)} MB) downloaded / 已下载${share.disabled?'':'<br>Not in Downloads? Tap <b>Share PDF</b> → Save to Files. / 找不到文件？按「分享PDF」→存到文件。'}<br><br>`);
-    toast('PDF downloaded / PDF已下载');
+    let dbSaved=null,dbErr=null;
+    try{
+      setBtnBusy(btn,'Saving PDF… / 存入数据库…');
+      dbSaved=await uploadPdfReport('internal',out.blob,out.name,out.pages);
+      if(dbSaved?.report){
+        form.elements.uploadedAt.value=dbSaved.report.updatedAt||new Date().toISOString();
+        const idx=cachedRecords.findIndex(x=>x.id===currentId);
+        if(idx>=0)cachedRecords[idx]={...cachedRecords[idx],status:'complete',hasInternalPdf:true,internalPdfUrl:dbSaved.report.url,internalPdfName:dbSaved.report.fileName,internalPdfSizeBytes:dbSaved.report.sizeBytes,data:{...(cachedRecords[idx].data||{}),uploadedAt:form.elements.uploadedAt.value}};
+      }
+    }catch(err){console.error(err);dbErr=err}
+    const pdfLinkHtml=dbSaved?.report?.url?`<br><a href="${esc(dbSaved.report.url)}" target="_blank" rel="noopener" style="color:#0f766e;font-weight:900">Open Saved PDF / 打开数据库PDF</a>`:'';
+    const warnHtml=dbErr?`<br><span style="color:#b45309">⚠ Failed to store PDF in database (${esc(dbErr.message||'error')}) / PDF存入数据库失败</span>`:'';
+    showUploadReminder(`✓ <strong>${esc(out.name)}</strong> (${out.pages} pages, ${(out.blob.size/1048576).toFixed(1)} MB) downloaded / 已下载${pdfLinkHtml}${warnHtml}${share.disabled?'':'<br>Not in Downloads? Tap <b>Share PDF</b> → Save to Files. / 找不到文件？按「分享PDF」→存到文件。'}<br><br>`);
+    toast(dbErr?'PDF downloaded (DB save failed) / PDF已下载（存入数据库失败）':'PDF saved to database & downloaded / PDF已存入数据库并下载');
   }catch(e){
     console.error(e);toast('PDF failed, opening print instead / 生成失败，改用打印');
     const d=buildPrintReport();document.title=`SiteVisit ${d.visitDate||''} - ${d.customerName||''}`;setTimeout(()=>window.print(),300);
@@ -1019,8 +1044,9 @@ document.getElementById('customerPdfBtn').onclick=async()=>{
   for(let n=1;n<=4;n++){if(!validateStep(n)){showStep(n);validateStep(n);return}}
   const btn=document.getElementById('customerPdfBtn');btn.disabled=true;
   try{
-    saveDraft(false);
+    await saveDraft(false,{immediate:true,force:true});
     const out=await buildCustomerPdfBlob(t=>{setBtnBusy(btn,'Preparing / 准备中 '+t)});
+    uploadPdfReport('customer',out.blob,out.name,out.pages).catch(console.error);
     btn.disabled=false;await deliverCustomerPdf(new File([out.blob],out.name,{type:'application/pdf'}));
   }catch(e){console.error(e);toast('Customer PDF failed / 顾客PDF生成失败');restoreBtn(btn)}
   finally{btn.disabled=false}

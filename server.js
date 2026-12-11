@@ -67,13 +67,33 @@ function stripDataUrlPrefix(b64) {
 }
 
 function mapVisitRow(r) {
+  const hasInternalPdf = Boolean(r.has_internal_pdf);
   return {
     id: r.id,
     status: r.status,
     appVersion: r.app_version,
     riskLevel: r.risk_level,
     photoCount: Number(r.photo_count || 0),
+    hasInternalPdf,
+    internalPdfUrl: hasInternalPdf ? `/api/visits/${encodeURIComponent(r.id)}/reports/internal/pdf` : null,
+    internalPdfName: r.internal_pdf_name || null,
+    internalPdfSizeBytes: r.internal_pdf_size_bytes != null ? Number(r.internal_pdf_size_bytes) : null,
     data: r.form_data || {},
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapReportRow(r) {
+  return {
+    id: r.id,
+    visitId: r.visit_id,
+    kind: r.kind,
+    fileName: r.file_name,
+    mimeType: r.mime_type,
+    sizeBytes: Number(r.size_bytes || 0),
+    pageCount: Number(r.page_count || 0),
+    url: `/api/visits/${encodeURIComponent(r.visit_id)}/reports/${encodeURIComponent(r.kind)}/pdf`,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -152,7 +172,10 @@ app.get('/api/visits', asyncRoute(async (req, res) => {
       v.form_data,
       v.created_at,
       v.updated_at,
-      COALESCE(p.cnt, 0) AS photo_count
+      COALESCE(p.cnt, 0) AS photo_count,
+      EXISTS(SELECT 1 FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = v.id AND rp.kind = 'internal') AS has_internal_pdf,
+      (SELECT rp.file_name FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = v.id AND rp.kind = 'internal' LIMIT 1) AS internal_pdf_name,
+      (SELECT rp.size_bytes FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = v.id AND rp.kind = 'internal' LIMIT 1) AS internal_pdf_size_bytes
     FROM site_assessment.site_visits v
     LEFT JOIN (
       SELECT visit_id, COUNT(*)::int AS cnt
@@ -181,7 +204,10 @@ app.get('/api/visits/:id', asyncRoute(async (req, res) => {
       v.form_data,
       v.created_at,
       v.updated_at,
-      (SELECT COUNT(*)::int FROM site_assessment.site_visit_photos p WHERE p.visit_id = v.id) AS photo_count
+      (SELECT COUNT(*)::int FROM site_assessment.site_visit_photos p WHERE p.visit_id = v.id) AS photo_count,
+      EXISTS(SELECT 1 FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = v.id AND rp.kind = 'internal') AS has_internal_pdf,
+      (SELECT rp.file_name FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = v.id AND rp.kind = 'internal' LIMIT 1) AS internal_pdf_name,
+      (SELECT rp.size_bytes FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = v.id AND rp.kind = 'internal' LIMIT 1) AS internal_pdf_size_bytes
      FROM site_assessment.site_visits v
      WHERE v.id = $1`,
     [id]
@@ -286,7 +312,10 @@ app.put('/api/visits/:id', asyncRoute(async (req, res) => {
       updated_at = NOW()
     RETURNING
       id, status, app_version, risk_level, form_data, created_at, updated_at,
-      (SELECT COUNT(*)::int FROM site_assessment.site_visit_photos p WHERE p.visit_id = site_assessment.site_visits.id) AS photo_count
+      (SELECT COUNT(*)::int FROM site_assessment.site_visit_photos p WHERE p.visit_id = site_assessment.site_visits.id) AS photo_count,
+      EXISTS(SELECT 1 FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = site_assessment.site_visits.id AND rp.kind = 'internal') AS has_internal_pdf,
+      (SELECT rp.file_name FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = site_assessment.site_visits.id AND rp.kind = 'internal' LIMIT 1) AS internal_pdf_name,
+      (SELECT rp.size_bytes FROM site_assessment.site_visit_reports rp WHERE rp.visit_id = site_assessment.site_visits.id AND rp.kind = 'internal' LIMIT 1) AS internal_pdf_size_bytes
   `;
 
   const result = await query(sql, params);
@@ -299,6 +328,143 @@ app.delete('/api/visits/:id', asyncRoute(async (req, res) => {
 
   const result = await query('DELETE FROM site_assessment.site_visits WHERE id = $1', [id]);
   res.json({ ok: true, deleted: result.rowCount > 0 });
+}));
+
+/* ---------- PDF Reports ---------- */
+app.get('/api/visits/:id/reports', asyncRoute(async (req, res) => {
+  const visitId = toNullableText(req.params.id);
+  if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
+
+  const result = await query(
+    `SELECT id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at
+     FROM site_assessment.site_visit_reports
+     WHERE visit_id = $1
+     ORDER BY updated_at DESC`,
+    [visitId]
+  );
+
+  res.json({ reports: result.rows.map(mapReportRow) });
+}));
+
+app.put(
+  '/api/visits/:id/reports/:kind',
+  express.raw({ type: 'application/pdf', limit: '50mb' }),
+  asyncRoute(async (req, res) => {
+    const visitId = toNullableText(req.params.id);
+    const kind = String(req.params.kind || '').trim().toLowerCase();
+    if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
+    if (kind !== 'internal' && kind !== 'customer') {
+      return res.status(400).json({ error: 'Invalid report kind' });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'Empty PDF body' });
+    }
+
+    let rawName = String(req.headers['x-file-name'] || '');
+    try {
+      rawName = decodeURIComponent(rawName);
+    } catch {
+      // keep rawName as-is if not valid URI encoding
+    }
+    const fileName = toNullableText(rawName) || `${kind}_report.pdf`;
+    const pageCount = Math.max(0, parseInt(String(req.headers['x-page-count'] || '0'), 10) || 0);
+    const reportId = `${visitId}:${kind}`;
+
+    await query(
+      `INSERT INTO site_assessment.site_visits (id, status, form_data)
+       VALUES ($1, 'draft', '{}'::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [visitId]
+    );
+
+    const isDirectPg = getDbMode() === 'pg';
+    const pdfParam = isDirectPg ? req.body : req.body.toString('base64');
+    const sql = isDirectPg
+      ? `INSERT INTO site_assessment.site_visit_reports (
+          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, 'application/pdf', octet_length($6), $5, $6, NOW(), NOW()
+        )
+        ON CONFLICT (visit_id, kind) DO UPDATE SET
+          file_name = EXCLUDED.file_name,
+          size_bytes = EXCLUDED.size_bytes,
+          page_count = EXCLUDED.page_count,
+          pdf_data = EXCLUDED.pdf_data,
+          updated_at = NOW()
+        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`
+      : `INSERT INTO site_assessment.site_visit_reports (
+          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, 'application/pdf', octet_length(decode($6, 'base64')), $5, decode($6, 'base64'), NOW(), NOW()
+        )
+        ON CONFLICT (visit_id, kind) DO UPDATE SET
+          file_name = EXCLUDED.file_name,
+          size_bytes = EXCLUDED.size_bytes,
+          page_count = EXCLUDED.page_count,
+          pdf_data = EXCLUDED.pdf_data,
+          updated_at = NOW()
+        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`;
+
+    const result = await query(sql, [reportId, visitId, kind, fileName, pageCount, pdfParam]);
+
+    if (kind === 'internal') {
+      await query(
+        `UPDATE site_assessment.site_visits
+         SET
+           uploaded_at = NOW(),
+           form_data = jsonb_set(
+             COALESCE(form_data, '{}'::jsonb),
+             '{uploadedAt}',
+             to_jsonb(to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+             true
+           ),
+           updated_at = NOW()
+         WHERE id = $1`,
+        [visitId]
+      );
+    } else {
+      await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [visitId]);
+    }
+
+    res.json({ report: mapReportRow(result.rows[0]) });
+  })
+);
+
+app.get('/api/visits/:id/reports/:kind/pdf', asyncRoute(async (req, res) => {
+  const visitId = toNullableText(req.params.id);
+  const kind = String(req.params.kind || '').trim().toLowerCase();
+  if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
+  if (kind !== 'internal' && kind !== 'customer') {
+    return res.status(400).json({ error: 'Invalid report kind' });
+  }
+
+  const isDirectPg = getDbMode() === 'pg';
+  const result = await query(
+    isDirectPg
+      ? `SELECT file_name, mime_type, pdf_data
+         FROM site_assessment.site_visit_reports
+         WHERE visit_id = $1 AND kind = $2`
+      : `SELECT file_name, mime_type, encode(pdf_data, 'base64') AS b64
+         FROM site_assessment.site_visit_reports
+         WHERE visit_id = $1 AND kind = $2`,
+    [visitId, kind]
+  );
+
+  if (!result.rows.length) {
+    return res.status(404).json({ error: 'PDF report not found' });
+  }
+
+  const row = result.rows[0];
+  const buf = isDirectPg ? row.pdf_data : (row.b64 ? Buffer.from(row.b64, 'base64') : null);
+  if (!buf || !buf.length) {
+    return res.status(404).json({ error: 'PDF report not found' });
+  }
+
+  const safeName = String(row.file_name || `${kind}_report.pdf`).replace(/["\\\r\n]/g, '_');
+  res.setHeader('Content-Type', row.mime_type || 'application/pdf');
+  res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+  res.setHeader('Cache-Control', 'private, max-age=60');
+  res.send(buf);
 }));
 
 app.get('/api/visits/:id/photos', asyncRoute(async (req, res) => {
@@ -483,6 +649,143 @@ app.delete('/api/photos/:photoId', asyncRoute(async (req, res) => {
   }
 
   res.json({ ok: true, deleted: result.rowCount > 0 });
+}));
+
+/* ---------- PDF Reports ---------- */
+app.get('/api/visits/:id/reports', asyncRoute(async (req, res) => {
+  const visitId = toNullableText(req.params.id);
+  if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
+
+  const result = await query(
+    `SELECT id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at
+     FROM site_assessment.site_visit_reports
+     WHERE visit_id = $1
+     ORDER BY updated_at DESC`,
+    [visitId]
+  );
+
+  res.json({ reports: result.rows.map(mapReportRow) });
+}));
+
+app.put(
+  '/api/visits/:id/reports/:kind',
+  express.raw({ type: 'application/pdf', limit: '50mb' }),
+  asyncRoute(async (req, res) => {
+    const visitId = toNullableText(req.params.id);
+    const kind = String(req.params.kind || '').trim().toLowerCase();
+    if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
+    if (kind !== 'internal' && kind !== 'customer') {
+      return res.status(400).json({ error: 'Invalid report kind' });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'Empty PDF body' });
+    }
+
+    let rawName = String(req.headers['x-file-name'] || '');
+    try {
+      rawName = decodeURIComponent(rawName);
+    } catch {
+      // keep rawName as-is if not valid URI encoding
+    }
+    const fileName = toNullableText(rawName) || `${kind}_report.pdf`;
+    const pageCount = Math.max(0, parseInt(String(req.headers['x-page-count'] || '0'), 10) || 0);
+    const reportId = `${visitId}:${kind}`;
+
+    await query(
+      `INSERT INTO site_assessment.site_visits (id, status, form_data)
+       VALUES ($1, 'draft', '{}'::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [visitId]
+    );
+
+    const isDirectPg = getDbMode() === 'pg';
+    const pdfParam = isDirectPg ? req.body : req.body.toString('base64');
+    const sql = isDirectPg
+      ? `INSERT INTO site_assessment.site_visit_reports (
+          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, 'application/pdf', octet_length($6), $5, $6, NOW(), NOW()
+        )
+        ON CONFLICT (visit_id, kind) DO UPDATE SET
+          file_name = EXCLUDED.file_name,
+          size_bytes = EXCLUDED.size_bytes,
+          page_count = EXCLUDED.page_count,
+          pdf_data = EXCLUDED.pdf_data,
+          updated_at = NOW()
+        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`
+      : `INSERT INTO site_assessment.site_visit_reports (
+          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, 'application/pdf', octet_length(decode($6, 'base64')), $5, decode($6, 'base64'), NOW(), NOW()
+        )
+        ON CONFLICT (visit_id, kind) DO UPDATE SET
+          file_name = EXCLUDED.file_name,
+          size_bytes = EXCLUDED.size_bytes,
+          page_count = EXCLUDED.page_count,
+          pdf_data = EXCLUDED.pdf_data,
+          updated_at = NOW()
+        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`;
+
+    const result = await query(sql, [reportId, visitId, kind, fileName, pageCount, pdfParam]);
+
+    if (kind === 'internal') {
+      await query(
+        `UPDATE site_assessment.site_visits
+         SET
+           uploaded_at = NOW(),
+           form_data = jsonb_set(
+             COALESCE(form_data, '{}'::jsonb),
+             '{uploadedAt}',
+             to_jsonb(to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+             true
+           ),
+           updated_at = NOW()
+         WHERE id = $1`,
+        [visitId]
+      );
+    } else {
+      await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [visitId]);
+    }
+
+    res.json({ report: mapReportRow(result.rows[0]) });
+  })
+);
+
+app.get('/api/visits/:id/reports/:kind/pdf', asyncRoute(async (req, res) => {
+  const visitId = toNullableText(req.params.id);
+  const kind = String(req.params.kind || '').trim().toLowerCase();
+  if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
+  if (kind !== 'internal' && kind !== 'customer') {
+    return res.status(400).json({ error: 'Invalid report kind' });
+  }
+
+  const isDirectPg = getDbMode() === 'pg';
+  const result = await query(
+    isDirectPg
+      ? `SELECT file_name, mime_type, pdf_data
+         FROM site_assessment.site_visit_reports
+         WHERE visit_id = $1 AND kind = $2`
+      : `SELECT file_name, mime_type, encode(pdf_data, 'base64') AS b64
+         FROM site_assessment.site_visit_reports
+         WHERE visit_id = $1 AND kind = $2`,
+    [visitId, kind]
+  );
+
+  if (!result.rows.length) {
+    return res.status(404).json({ error: 'PDF report not found' });
+  }
+
+  const row = result.rows[0];
+  const buf = isDirectPg ? row.pdf_data : (row.b64 ? Buffer.from(row.b64, 'base64') : null);
+  if (!buf || !buf.length) {
+    return res.status(404).json({ error: 'PDF report not found' });
+  }
+
+  const safeName = String(row.file_name || `${kind}_report.pdf`).replace(/["\\\r\n]/g, '_');
+  res.setHeader('Content-Type', row.mime_type || 'application/pdf');
+  res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+  res.setHeader('Cache-Control', 'private, max-age=60');
+  res.send(buf);
 }));
 
 /* ---------- Frontend Routes ---------- */
