@@ -383,7 +383,7 @@ app.put(
       ? `INSERT INTO site_assessment.site_visit_reports (
           id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
         ) VALUES (
-          $1, $2, $3, $4, 'application/pdf', octet_length($6), $5, $6, NOW(), NOW()
+          $1, $2, $3, $4, 'application/pdf', octet_length($6::bytea), $5, $6::bytea, NOW(), NOW()
         )
         ON CONFLICT (visit_id, kind) DO UPDATE SET
           file_name = EXCLUDED.file_name,
@@ -704,7 +704,7 @@ app.put(
       ? `INSERT INTO site_assessment.site_visit_reports (
           id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
         ) VALUES (
-          $1, $2, $3, $4, 'application/pdf', octet_length($6), $5, $6, NOW(), NOW()
+          $1, $2, $3, $4, 'application/pdf', octet_length($6::bytea), $5, $6::bytea, NOW(), NOW()
         )
         ON CONFLICT (visit_id, kind) DO UPDATE SET
           file_name = EXCLUDED.file_name,
