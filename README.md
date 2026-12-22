@@ -6,11 +6,22 @@ The Site Assessment Dashboard (`Eternalgy SiteFlow`) enables agents to record an
 
 Data is stored in PostgreSQL under the dedicated `site_assessment` schema:
 - `site_assessment.site_visits` — survey records, structured summary fields, risk level, timestamps, and full `form_data` JSONB.
-- `site_assessment.site_visit_photos` — compressed JPEG photos and annotated (`marked`) image binaries (`BYTEA`) linked to `site_visits` with `ON DELETE CASCADE`.
+- `site_assessment.site_visit_photos` — storage keys and details of photos and annotated (`marked`) images, linked to `site_visits` with `ON DELETE CASCADE`.
+- `site_assessment.site_visit_reports` — storage keys and details of generated PDF reports.
+
+## File Storage
+
+Photos and PDFs are stored in `eter-drive-api` (S3-compatible, bucket `video`) under `site-assessment/YYYY/MM/DD/<uuid>-<filename>`. PostgreSQL keeps only the key. The browser never talks to the storage directly; the server uploads and downloads.
+
+1. Set `ETER_DRIVE_S3_ACCESS_KEY_ID` and `ETER_DRIVE_S3_SECRET_ACCESS_KEY`. Without them, photo and PDF uploads fail.
+2. Run `npm run storage:check` to test the real storage (upload, download, SHA-256 compare, delete).
+3. Run `npm run storage:migrate` once to move files that older versions saved inside PostgreSQL. Until then they still open normally.
+
+Deleting or replacing a photo or PDF also deletes its old file from storage.
 
 ## Second Database (`MAIN_DATABASE_URL`)
 
-When `MAIN_DATABASE_URL` is set, every visit, photo and PDF report is also copied to that database, in the same `site_assessment` schema (created automatically).
+When `MAIN_DATABASE_URL` is set, every visit, photo and PDF record is also copied to that database (storage keys, not the files), in the same `site_assessment` schema (created automatically).
 
 - `DATABASE_URL` stays the source of truth; the app only shows data from it.
 - Copying runs in the background. If the main database is down, saving still works and missed records are copied once it is back.

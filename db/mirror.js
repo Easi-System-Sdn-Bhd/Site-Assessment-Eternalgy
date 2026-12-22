@@ -1,5 +1,6 @@
-// Mirrors visits (with their photos and PDF reports) from the primary database
-// into the main database (MAIN_DATABASE_URL).
+// Mirrors visits (with their photo and PDF records) from the primary database
+// into the main database (MAIN_DATABASE_URL). File contents are in file storage,
+// so only their storage keys are copied.
 //
 // The primary is the source of truth. A changed visit is copied in the
 // background, so an unavailable main database never blocks saving. Anything
@@ -21,20 +22,19 @@ const CHILD_TABLES = [
   {
     name: 'site_visit_photos',
     columns: [
-      'id', 'visit_id', 'category', 'file_name', 'mime_type', 'size_bytes', 'image_data',
-      'marked_mime_type', 'marked_size_bytes', 'marked_image_data', 'quality', 'taken_at',
+      'id', 'visit_id', 'category', 'file_name', 'mime_type', 'size_bytes', 'storage_key',
+      'marked_mime_type', 'marked_size_bytes', 'marked_storage_key', 'quality', 'taken_at',
       'created_at', 'updated_at',
     ],
   },
   {
     name: 'site_visit_reports',
     columns: [
-      'id', 'visit_id', 'kind', 'file_name', 'mime_type', 'size_bytes', 'page_count', 'pdf_data',
+      'id', 'visit_id', 'kind', 'file_name', 'mime_type', 'size_bytes', 'page_count', 'storage_key',
       'created_at', 'updated_at',
     ],
   },
 ];
-const BINARY_COLUMNS = new Set(['image_data', 'marked_image_data', 'pdf_data']);
 
 // Microsecond precision, independent of either server's time zone setting.
 const STAMP = `to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') AS stamp`;
@@ -56,14 +56,14 @@ function runExclusive(fn) {
   return result;
 }
 
-// Values travel as text (base64 for binary) so dates, JSON and microseconds are copied exactly.
+// Values travel as text so dates, JSON and microseconds are copied exactly.
 function selectSql(table, columns) {
-  const list = columns.map((c) => (BINARY_COLUMNS.has(c) ? `encode(${c}, 'base64') AS ${c}` : `${c}::text AS ${c}`));
+  const list = columns.map((c) => `${c}::text AS ${c}`);
   return `SELECT ${list.join(', ')} FROM site_assessment.${table} WHERE id = $1`;
 }
 
 function upsertSql(table, columns) {
-  const values = columns.map((c, i) => (BINARY_COLUMNS.has(c) ? `decode($${i + 1}, 'base64')` : `$${i + 1}`));
+  const values = columns.map((c, i) => `$${i + 1}`);
   const updates = columns.filter((c) => c !== 'id').map((c) => `${c} = EXCLUDED.${c}`);
   return `INSERT INTO site_assessment.${table} (${columns.join(', ')}) VALUES (${values.join(', ')})
     ON CONFLICT (id) DO UPDATE SET ${updates.join(', ')}`;

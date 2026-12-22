@@ -9,9 +9,13 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "db:init": "node db/migrate.js"
+    "db:init": "node db/migrate.js",
+    "storage:check": "node scripts/storage-check.js",
+    "storage:migrate": "node scripts/move-files-to-storage.js"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1195.0",
+    "@smithy/node-http-handler": "^4.14.2",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "pg": "^8.13.1"

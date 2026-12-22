@@ -75,3 +75,11 @@ CREATE TABLE IF NOT EXISTS site_assessment.site_visit_reports (
 );
 
 CREATE INDEX IF NOT EXISTS idx_site_visit_reports_visit_id ON site_assessment.site_visit_reports (visit_id);
+
+-- Photos and PDFs are kept in file storage; only the object key is stored here.
+-- The BYTEA columns hold files from older versions until `npm run storage:migrate` moves them.
+ALTER TABLE site_assessment.site_visit_photos ADD COLUMN IF NOT EXISTS storage_key TEXT;
+ALTER TABLE site_assessment.site_visit_photos ADD COLUMN IF NOT EXISTS marked_storage_key TEXT;
+ALTER TABLE site_assessment.site_visit_photos ALTER COLUMN image_data DROP NOT NULL;
+ALTER TABLE site_assessment.site_visit_reports ADD COLUMN IF NOT EXISTS storage_key TEXT;
+ALTER TABLE site_assessment.site_visit_reports ALTER COLUMN pdf_data DROP NOT NULL;

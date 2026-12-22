@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { closeDb, getDbMode, query } from './db/client.js';
 import { ensureSchema } from './db/migrate.js';
 import { deleteVisitEverywhere, getMirrorStatus, mirrorVisit, startMirror, stopMirror } from './db/mirror.js';
+import { deleteFiles, getFile, isStorageConfigured, putFile } from './storage/client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -121,6 +122,23 @@ function mapPhotoRow(r) {
   };
 }
 
+/** Read a file by storage key, or from the bytes older versions kept in PostgreSQL. */
+async function loadFile(row) {
+  if (row?.storage_key) return getFile(row.storage_key);
+  return row?.b64 ? Buffer.from(row.b64, 'base64') : null;
+}
+
+/** Upload a file, then save its key. If saving fails, the upload is removed again. */
+async function storeFile(body, fileName, contentType, save) {
+  const key = await putFile(body, fileName, contentType);
+  try {
+    return await save(key);
+  } catch (err) {
+    deleteFiles([key]);
+    throw err;
+  }
+}
+
 function asyncRoute(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
@@ -134,6 +152,7 @@ app.get('/api/health', asyncRoute(async (req, res) => {
     dbTime: result.rows[0]?.now || null,
     schema: 'site_assessment',
     mainDb: getMirrorStatus(),
+    storageConfigured: isStorageConfigured(),
   });
 }));
 
@@ -329,7 +348,14 @@ app.delete('/api/visits/:id', asyncRoute(async (req, res) => {
   const id = toNullableText(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid visit id' });
 
+  const files = await query(
+    `SELECT storage_key FROM site_assessment.site_visit_photos WHERE visit_id = $1
+     UNION ALL SELECT marked_storage_key FROM site_assessment.site_visit_photos WHERE visit_id = $1
+     UNION ALL SELECT storage_key FROM site_assessment.site_visit_reports WHERE visit_id = $1`,
+    [id]
+  );
   const result = await deleteVisitEverywhere(id);
+  deleteFiles(files.rows.map((r) => r.storage_key));
   res.json({ ok: true, deleted: result.rowCount > 0 });
 }));
 
@@ -380,35 +406,26 @@ app.put(
       [visitId]
     );
 
-    const isDirectPg = getDbMode() === 'pg';
-    const pdfParam = isDirectPg ? req.body : req.body.toString('base64');
-    const sql = isDirectPg
-      ? `INSERT INTO site_assessment.site_visit_reports (
-          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
+    const previous = await query('SELECT storage_key FROM site_assessment.site_visit_reports WHERE id = $1', [reportId]);
+    const result = await storeFile(req.body, fileName, 'application/pdf', (key) =>
+      query(
+        `INSERT INTO site_assessment.site_visit_reports (
+          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, storage_key, created_at, updated_at
         ) VALUES (
-          $1, $2, $3, $4, 'application/pdf', octet_length($6::bytea), $5, $6::bytea, NOW(), NOW()
+          $1, $2, $3, $4, 'application/pdf', $5, $6, $7, NOW(), NOW()
         )
         ON CONFLICT (visit_id, kind) DO UPDATE SET
           file_name = EXCLUDED.file_name,
           size_bytes = EXCLUDED.size_bytes,
           page_count = EXCLUDED.page_count,
-          pdf_data = EXCLUDED.pdf_data,
+          storage_key = EXCLUDED.storage_key,
+          pdf_data = NULL,
           updated_at = NOW()
-        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`
-      : `INSERT INTO site_assessment.site_visit_reports (
-          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
-        ) VALUES (
-          $1, $2, $3, $4, 'application/pdf', octet_length(decode($6, 'base64')), $5, decode($6, 'base64'), NOW(), NOW()
-        )
-        ON CONFLICT (visit_id, kind) DO UPDATE SET
-          file_name = EXCLUDED.file_name,
-          size_bytes = EXCLUDED.size_bytes,
-          page_count = EXCLUDED.page_count,
-          pdf_data = EXCLUDED.pdf_data,
-          updated_at = NOW()
-        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`;
-
-    const result = await query(sql, [reportId, visitId, kind, fileName, pageCount, pdfParam]);
+        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`,
+        [reportId, visitId, kind, fileName, req.body.length, pageCount, key]
+      )
+    );
+    deleteFiles(previous.rows.map((r) => r.storage_key));
 
     if (kind === 'internal') {
       await query(
@@ -442,15 +459,10 @@ app.get('/api/visits/:id/reports/:kind/pdf', asyncRoute(async (req, res) => {
     return res.status(400).json({ error: 'Invalid report kind' });
   }
 
-  const isDirectPg = getDbMode() === 'pg';
   const result = await query(
-    isDirectPg
-      ? `SELECT file_name, mime_type, pdf_data
-         FROM site_assessment.site_visit_reports
-         WHERE visit_id = $1 AND kind = $2`
-      : `SELECT file_name, mime_type, encode(pdf_data, 'base64') AS b64
-         FROM site_assessment.site_visit_reports
-         WHERE visit_id = $1 AND kind = $2`,
+    `SELECT file_name, mime_type, storage_key, encode(pdf_data, 'base64') AS b64
+     FROM site_assessment.site_visit_reports
+     WHERE visit_id = $1 AND kind = $2`,
     [visitId, kind]
   );
 
@@ -459,14 +471,17 @@ app.get('/api/visits/:id/reports/:kind/pdf', asyncRoute(async (req, res) => {
   }
 
   const row = result.rows[0];
-  const buf = isDirectPg ? row.pdf_data : (row.b64 ? Buffer.from(row.b64, 'base64') : null);
+  const buf = await loadFile(row);
   if (!buf || !buf.length) {
     return res.status(404).json({ error: 'PDF report not found' });
   }
 
-  const safeName = String(row.file_name || `${kind}_report.pdf`).replace(/["\\\r\n]/g, '_');
+  // HTTP headers are ASCII only, so names with Chinese characters go in filename*.
+  const fullName = String(row.file_name || `${kind}_report.pdf`);
+  const asciiName = fullName.replace(/[^\x20-\x7e]|["\\]/g, '_');
+  const encodedName = encodeURIComponent(fullName).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
   res.setHeader('Content-Type', row.mime_type || 'application/pdf');
-  res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+  res.setHeader('Content-Disposition', `inline; filename="${asciiName}"; filename*=UTF-8''${encodedName}`);
   res.setHeader('Cache-Control', 'private, max-age=60');
   res.send(buf);
 }));
@@ -485,7 +500,7 @@ app.get('/api/visits/:id/photos', asyncRoute(async (req, res) => {
       size_bytes,
       marked_mime_type,
       marked_size_bytes,
-      (marked_image_data IS NOT NULL) AS has_marked,
+      (marked_storage_key IS NOT NULL OR marked_image_data IS NOT NULL) AS has_marked,
       quality,
       taken_at,
       created_at,
@@ -516,6 +531,9 @@ app.post('/api/visits/:id/photos', asyncRoute(async (req, res) => {
     return res.status(400).json({ error: 'id, category, and imageBase64 are required' });
   }
 
+  const image = Buffer.from(imageBase64, 'base64');
+  if (!image.length) return res.status(400).json({ error: 'imageBase64 is not a valid image' });
+
   // Ensure parent visit exists to prevent FK violation during early photo uploads
   await query(
     `INSERT INTO site_assessment.site_visits (id, status, form_data)
@@ -524,16 +542,17 @@ app.post('/api/visits/:id/photos', asyncRoute(async (req, res) => {
     [visitId]
   );
 
-  const result = await query(
+  const previous = await query('SELECT storage_key FROM site_assessment.site_visit_photos WHERE id = $1', [photoId]);
+  const result = await storeFile(image, fileName, mimeType, (key) => query(
     `INSERT INTO site_assessment.site_visit_photos (
       id, visit_id, category, file_name, mime_type,
-      size_bytes, image_data, quality, taken_at, created_at, updated_at
+      size_bytes, storage_key, quality, taken_at, created_at, updated_at
     ) VALUES (
       $1, $2, $3, $4, $5,
-      octet_length(decode($6, 'base64')),
-      decode($6, 'base64'),
-      $7::jsonb,
-      $8,
+      $6,
+      $7,
+      $8::jsonb,
+      $9,
       NOW(),
       NOW()
     )
@@ -543,17 +562,19 @@ app.post('/api/visits/:id/photos', asyncRoute(async (req, res) => {
       file_name = EXCLUDED.file_name,
       mime_type = EXCLUDED.mime_type,
       size_bytes = EXCLUDED.size_bytes,
-      image_data = EXCLUDED.image_data,
+      storage_key = EXCLUDED.storage_key,
+      image_data = NULL,
       quality = EXCLUDED.quality,
       taken_at = EXCLUDED.taken_at,
       updated_at = NOW()
     RETURNING
       id, visit_id, category, file_name, mime_type, size_bytes,
       marked_mime_type, marked_size_bytes,
-      (marked_image_data IS NOT NULL) AS has_marked,
+      (marked_storage_key IS NOT NULL OR marked_image_data IS NOT NULL) AS has_marked,
       quality, taken_at, created_at, updated_at`,
-    [photoId, visitId, category, fileName, mimeType, imageBase64, qualityJson, takenAt]
-  );
+    [photoId, visitId, category, fileName, mimeType, image.length, key, qualityJson, takenAt]
+  ));
+  deleteFiles(previous.rows.map((r) => r.storage_key));
 
   await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [visitId]);
 
@@ -573,21 +594,32 @@ app.put('/api/photos/:photoId/marked', asyncRoute(async (req, res) => {
     return res.status(400).json({ error: 'markedImageBase64 is required' });
   }
 
-  const result = await query(
+  const marked = Buffer.from(markedBase64, 'base64');
+  if (!marked.length) return res.status(400).json({ error: 'markedImageBase64 is not a valid image' });
+
+  const previous = await query(
+    'SELECT file_name, marked_storage_key FROM site_assessment.site_visit_photos WHERE id = $1',
+    [photoId]
+  );
+  if (!previous.rows.length) return res.status(404).json({ error: 'Photo not found' });
+
+  const result = await storeFile(marked, `marked-${previous.rows[0].file_name}`, mimeType, (key) => query(
     `UPDATE site_assessment.site_visit_photos
      SET
-       marked_image_data = decode($2, 'base64'),
+       marked_storage_key = $2,
+       marked_image_data = NULL,
        marked_mime_type = $3,
-       marked_size_bytes = octet_length(decode($2, 'base64')),
+       marked_size_bytes = $4,
        updated_at = NOW()
      WHERE id = $1
      RETURNING
        id, visit_id, category, file_name, mime_type, size_bytes,
        marked_mime_type, marked_size_bytes,
-       (marked_image_data IS NOT NULL) AS has_marked,
+       (marked_storage_key IS NOT NULL OR marked_image_data IS NOT NULL) AS has_marked,
        quality, taken_at, created_at, updated_at`,
-    [photoId, markedBase64, mimeType]
-  );
+    [photoId, key, mimeType, marked.length]
+  ));
+  deleteFiles([previous.rows[0].marked_storage_key]);
 
   if (!result.rows.length) return res.status(404).json({ error: 'Photo not found' });
 
@@ -602,17 +634,15 @@ app.get('/api/photos/:photoId/image', asyncRoute(async (req, res) => {
   if (!photoId) return res.status(400).json({ error: 'Invalid photo id' });
 
   const result = await query(
-    `SELECT mime_type, encode(image_data, 'base64') AS b64
+    `SELECT mime_type, storage_key, encode(image_data, 'base64') AS b64
      FROM site_assessment.site_visit_photos
      WHERE id = $1`,
     [photoId]
   );
 
-  if (!result.rows.length || !result.rows[0].b64) {
-    return res.status(404).json({ error: 'Photo not found' });
-  }
+  const buf = await loadFile(result.rows[0]);
+  if (!buf) return res.status(404).json({ error: 'Photo not found' });
 
-  const buf = Buffer.from(result.rows[0].b64, 'base64');
   res.setHeader('Content-Type', result.rows[0].mime_type || 'image/jpeg');
   res.setHeader('Cache-Control', 'private, max-age=3600');
   res.send(buf);
@@ -623,17 +653,15 @@ app.get('/api/photos/:photoId/marked', asyncRoute(async (req, res) => {
   if (!photoId) return res.status(400).json({ error: 'Invalid photo id' });
 
   const result = await query(
-    `SELECT marked_mime_type, encode(marked_image_data, 'base64') AS b64
+    `SELECT marked_mime_type, marked_storage_key AS storage_key, encode(marked_image_data, 'base64') AS b64
      FROM site_assessment.site_visit_photos
-     WHERE id = $1 AND marked_image_data IS NOT NULL`,
+     WHERE id = $1`,
     [photoId]
   );
 
-  if (!result.rows.length || !result.rows[0].b64) {
-    return res.status(404).json({ error: 'Marked photo not found' });
-  }
+  const buf = await loadFile(result.rows[0]);
+  if (!buf) return res.status(404).json({ error: 'Marked photo not found' });
 
-  const buf = Buffer.from(result.rows[0].b64, 'base64');
   res.setHeader('Content-Type', result.rows[0].marked_mime_type || 'image/jpeg');
   res.setHeader('Cache-Control', 'private, max-age=3600');
   res.send(buf);
@@ -644,7 +672,7 @@ app.delete('/api/photos/:photoId', asyncRoute(async (req, res) => {
   if (!photoId) return res.status(400).json({ error: 'Invalid photo id' });
 
   const result = await query(
-    'DELETE FROM site_assessment.site_visit_photos WHERE id = $1 RETURNING visit_id',
+    'DELETE FROM site_assessment.site_visit_photos WHERE id = $1 RETURNING visit_id, storage_key, marked_storage_key',
     [photoId]
   );
 
@@ -653,147 +681,10 @@ app.delete('/api/photos/:photoId', asyncRoute(async (req, res) => {
       result.rows[0].visit_id,
     ]);
     mirrorVisit(result.rows[0].visit_id);
+    deleteFiles([result.rows[0].storage_key, result.rows[0].marked_storage_key]);
   }
 
   res.json({ ok: true, deleted: result.rowCount > 0 });
-}));
-
-/* ---------- PDF Reports ---------- */
-app.get('/api/visits/:id/reports', asyncRoute(async (req, res) => {
-  const visitId = toNullableText(req.params.id);
-  if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
-
-  const result = await query(
-    `SELECT id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at
-     FROM site_assessment.site_visit_reports
-     WHERE visit_id = $1
-     ORDER BY updated_at DESC`,
-    [visitId]
-  );
-
-  res.json({ reports: result.rows.map(mapReportRow) });
-}));
-
-app.put(
-  '/api/visits/:id/reports/:kind',
-  express.raw({ type: 'application/pdf', limit: '50mb' }),
-  asyncRoute(async (req, res) => {
-    const visitId = toNullableText(req.params.id);
-    const kind = String(req.params.kind || '').trim().toLowerCase();
-    if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
-    if (kind !== 'internal' && kind !== 'customer') {
-      return res.status(400).json({ error: 'Invalid report kind' });
-    }
-    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-      return res.status(400).json({ error: 'Empty PDF body' });
-    }
-
-    let rawName = String(req.headers['x-file-name'] || '');
-    try {
-      rawName = decodeURIComponent(rawName);
-    } catch {
-      // keep rawName as-is if not valid URI encoding
-    }
-    const fileName = toNullableText(rawName) || `${kind}_report.pdf`;
-    const pageCount = Math.max(0, parseInt(String(req.headers['x-page-count'] || '0'), 10) || 0);
-    const reportId = `${visitId}:${kind}`;
-
-    await query(
-      `INSERT INTO site_assessment.site_visits (id, status, form_data)
-       VALUES ($1, 'draft', '{}'::jsonb)
-       ON CONFLICT (id) DO NOTHING`,
-      [visitId]
-    );
-
-    const isDirectPg = getDbMode() === 'pg';
-    const pdfParam = isDirectPg ? req.body : req.body.toString('base64');
-    const sql = isDirectPg
-      ? `INSERT INTO site_assessment.site_visit_reports (
-          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
-        ) VALUES (
-          $1, $2, $3, $4, 'application/pdf', octet_length($6::bytea), $5, $6::bytea, NOW(), NOW()
-        )
-        ON CONFLICT (visit_id, kind) DO UPDATE SET
-          file_name = EXCLUDED.file_name,
-          size_bytes = EXCLUDED.size_bytes,
-          page_count = EXCLUDED.page_count,
-          pdf_data = EXCLUDED.pdf_data,
-          updated_at = NOW()
-        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`
-      : `INSERT INTO site_assessment.site_visit_reports (
-          id, visit_id, kind, file_name, mime_type, size_bytes, page_count, pdf_data, created_at, updated_at
-        ) VALUES (
-          $1, $2, $3, $4, 'application/pdf', octet_length(decode($6, 'base64')), $5, decode($6, 'base64'), NOW(), NOW()
-        )
-        ON CONFLICT (visit_id, kind) DO UPDATE SET
-          file_name = EXCLUDED.file_name,
-          size_bytes = EXCLUDED.size_bytes,
-          page_count = EXCLUDED.page_count,
-          pdf_data = EXCLUDED.pdf_data,
-          updated_at = NOW()
-        RETURNING id, visit_id, kind, file_name, mime_type, size_bytes, page_count, created_at, updated_at`;
-
-    const result = await query(sql, [reportId, visitId, kind, fileName, pageCount, pdfParam]);
-
-    if (kind === 'internal') {
-      await query(
-        `UPDATE site_assessment.site_visits
-         SET
-           uploaded_at = NOW(),
-           form_data = jsonb_set(
-             COALESCE(form_data, '{}'::jsonb),
-             '{uploadedAt}',
-             to_jsonb(to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
-             true
-           ),
-           updated_at = NOW()
-         WHERE id = $1`,
-        [visitId]
-      );
-    } else {
-      await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [visitId]);
-    }
-
-    mirrorVisit(visitId);
-    res.json({ report: mapReportRow(result.rows[0]) });
-  })
-);
-
-app.get('/api/visits/:id/reports/:kind/pdf', asyncRoute(async (req, res) => {
-  const visitId = toNullableText(req.params.id);
-  const kind = String(req.params.kind || '').trim().toLowerCase();
-  if (!visitId) return res.status(400).json({ error: 'Invalid visit id' });
-  if (kind !== 'internal' && kind !== 'customer') {
-    return res.status(400).json({ error: 'Invalid report kind' });
-  }
-
-  const isDirectPg = getDbMode() === 'pg';
-  const result = await query(
-    isDirectPg
-      ? `SELECT file_name, mime_type, pdf_data
-         FROM site_assessment.site_visit_reports
-         WHERE visit_id = $1 AND kind = $2`
-      : `SELECT file_name, mime_type, encode(pdf_data, 'base64') AS b64
-         FROM site_assessment.site_visit_reports
-         WHERE visit_id = $1 AND kind = $2`,
-    [visitId, kind]
-  );
-
-  if (!result.rows.length) {
-    return res.status(404).json({ error: 'PDF report not found' });
-  }
-
-  const row = result.rows[0];
-  const buf = isDirectPg ? row.pdf_data : (row.b64 ? Buffer.from(row.b64, 'base64') : null);
-  if (!buf || !buf.length) {
-    return res.status(404).json({ error: 'PDF report not found' });
-  }
-
-  const safeName = String(row.file_name || `${kind}_report.pdf`).replace(/["\\\r\n]/g, '_');
-  res.setHeader('Content-Type', row.mime_type || 'application/pdf');
-  res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
-  res.setHeader('Cache-Control', 'private, max-age=60');
-  res.send(buf);
 }));
 
 /* ---------- Frontend Routes ---------- */
@@ -818,7 +709,7 @@ app.get(['/', '/index.html'], (req, res) => {
 app.use((err, req, res, next) => {
   console.error(err);
   if (res.headersSent) return next(err);
-  res.status(500).json({ error: err.message || 'Internal server error' });
+  res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
 
 /* ---------- Startup ---------- */
@@ -827,6 +718,9 @@ let server = null;
 async function start() {
   await ensureSchema();
   startMirror();
+  if (!isStorageConfigured()) {
+    console.warn('File storage is not configured: photo and PDF uploads will fail until the ETER_DRIVE_S3_* variables are set.');
+  }
   server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Eternalgy SiteFlow running on http://localhost:${PORT} (DB mode: ${getDbMode()})`);
   });
