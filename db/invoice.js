@@ -42,3 +42,37 @@ export async function lookupInvoice(uid) {
     agentName: text(row.agent_name),
   };
 }
+
+// The way back from an invoice to its report: public.invoice.linked_site_assessment (visit id)
+// and site_assessment_report_url (the PDF). Only rows whose link is wrong are written.
+const UNLINK_SQL = `
+  UPDATE public.invoice i
+  SET linked_site_assessment = NULL, site_assessment_report_url = NULL
+  WHERE i.linked_site_assessment IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM site_assessment.site_visit_reports r
+      WHERE r.visit_id = i.linked_site_assessment AND r.kind = 'internal'
+    )
+`;
+
+// With several submitted reports for one invoice, the latest one is linked.
+const LINK_SQL = `
+  UPDATE public.invoice i
+  SET linked_site_assessment = s.id,
+      site_assessment_report_url = $1::text || '/api/visits/' || s.id || '/reports/internal/pdf'
+  FROM (
+    SELECT DISTINCT ON (v.invoice_uid) v.invoice_uid, v.id
+    FROM site_assessment.site_visits v
+    JOIN site_assessment.site_visit_reports r ON r.visit_id = v.id AND r.kind = 'internal'
+    WHERE v.invoice_uid IS NOT NULL
+    ORDER BY v.invoice_uid, r.updated_at DESC
+  ) s
+  WHERE i.bubble_id = s.invoice_uid AND i.linked_site_assessment IS DISTINCT FROM s.id
+`;
+
+/** Runs on the main database, which holds both the invoices and the copied reports. */
+export async function linkReportsToInvoices() {
+  const domain = process.env.RAILWAY_PUBLIC_DOMAIN;
+  await getMainPool().query(UNLINK_SQL);
+  await getMainPool().query(LINK_SQL, [domain ? `https://${domain}` : '']);
+}

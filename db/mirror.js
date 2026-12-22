@@ -7,6 +7,7 @@
 // missed is found by reconcile(), which compares updated_at on both sides.
 import { getMainPool, hasMainDb, query } from './client.js';
 import { ensureSchema } from './migrate.js';
+import { linkReportsToInvoices } from './invoice.js';
 
 const RETRY_MS = 30_000;
 const RECONCILE_MS = 5 * 60_000;
@@ -49,6 +50,7 @@ let schemaReady = false;
 let lastReconcileAt = 0;
 let lastSyncedAt = null;
 let lastOk = null;
+let invoiceLinkError = null;
 
 function runExclusive(fn) {
   const result = lock.then(fn);
@@ -152,6 +154,14 @@ async function runPass() {
       if (!/^[0-9A-Z]{5}$/.test(err.code || '')) break;
     }
   }
+  // Reported on its own: a failed invoice link never counts as a failed copy. Tried again next pass.
+  try {
+    await runExclusive(linkReportsToInvoices);
+    invoiceLinkError = null;
+  } catch (err) {
+    invoiceLinkError = err.message || err.code;
+    console.error('Linking reports to invoices failed, will retry:', invoiceLinkError);
+  }
   lastOk = ok;
   return ok;
 }
@@ -206,7 +216,9 @@ export async function deleteVisitEverywhere(visitId) {
       throw new Error('Main database is unavailable, nothing was deleted. Please try again.');
     }
     try {
-      return await query(sql, [visitId]);
+      const result = await query(sql, [visitId]);
+      kick(); // removes the deleted report's link from its invoice
+      return result;
     } catch (err) {
       mirrorVisit(visitId);
       throw err;
@@ -216,7 +228,7 @@ export async function deleteVisitEverywhere(visitId) {
 
 export function getMirrorStatus() {
   if (!hasMainDb()) return { configured: false };
-  return { configured: true, ok: lastOk, pending: dirty.size, lastSyncedAt };
+  return { configured: true, ok: lastOk, pending: dirty.size, lastSyncedAt, invoiceLinkError };
 }
 
 /** Stop syncing after the visit in progress. Anything left is reconciled on next start. */
