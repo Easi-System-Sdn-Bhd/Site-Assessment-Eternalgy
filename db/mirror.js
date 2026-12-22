@@ -16,7 +16,7 @@ const VISIT_COLUMNS = [
   'property_type', 'tnb_bill', 'tnb_account', 'roof_type', 'roof_age', 'roof_leak', 'roof_repaired',
   'roof_replaced', 'obstruction', 'skylift_parking', 'overhead_cable', 'phase', 'upstairs_db',
   'system_type', 'inverter_location', 'cable_routing', 'risk_level', 'visit_start_time',
-  'visit_completed_time', 'uploaded_at', 'form_data', 'created_at', 'updated_at',
+  'visit_completed_time', 'uploaded_at', 'form_data', 'invoice_uid', 'created_at', 'updated_at',
 ];
 const CHILD_TABLES = [
   {

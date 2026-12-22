@@ -83,3 +83,7 @@ ALTER TABLE site_assessment.site_visit_photos ADD COLUMN IF NOT EXISTS marked_st
 ALTER TABLE site_assessment.site_visit_photos ALTER COLUMN image_data DROP NOT NULL;
 ALTER TABLE site_assessment.site_visit_reports ADD COLUMN IF NOT EXISTS storage_key TEXT;
 ALTER TABLE site_assessment.site_visit_reports ALTER COLUMN pdf_data DROP NOT NULL;
+
+-- The invoice (public.invoice.bubble_id in the main database) a visit belongs to.
+ALTER TABLE site_assessment.site_visits ADD COLUMN IF NOT EXISTS invoice_uid TEXT;
+CREATE INDEX IF NOT EXISTS idx_site_visits_invoice_uid ON site_assessment.site_visits (invoice_uid);

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDb, getDbMode, query } from './db/client.js';
 import { ensureSchema } from './db/migrate.js';
+import { lookupInvoice } from './db/invoice.js';
 import { deleteVisitEverywhere, getMirrorStatus, mirrorVisit, startMirror, stopMirror } from './db/mirror.js';
 import { deleteFiles, getFile, isStorageConfigured, putFile } from './storage/client.js';
 
@@ -156,6 +157,33 @@ app.get('/api/health', asyncRoute(async (req, res) => {
   });
 }));
 
+// Invoice details for the ?invoice_uid= link. Always answers: a UID that is unknown or
+// cannot be checked is labelled, and the form still opens.
+app.get('/api/invoice/:uid', asyncRoute(async (req, res) => {
+  const uid = String(req.params.uid || '').trim();
+  let invoice = null;
+  let check = 'notfound';
+  let visitId = null;
+  try {
+    invoice = await lookupInvoice(uid);
+    if (invoice) check = 'found';
+  } catch (err) {
+    check = 'unchecked';
+    console.error(`Invoice lookup failed for ${uid}:`, err.message || err.code);
+  }
+  try {
+    const result = await query(
+      'SELECT id FROM site_assessment.site_visits WHERE invoice_uid = $1 ORDER BY updated_at DESC LIMIT 1',
+      [uid]
+    );
+    visitId = result.rows[0]?.id || null;
+  } catch (err) {
+    console.error(`Visit lookup failed for invoice ${uid}:`, err.message || err.code);
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ uid, check, invoice, visitId });
+}));
+
 app.get('/api/visits', asyncRoute(async (req, res) => {
   const q = toNullableText(req.query.q);
   const statusFilter = req.query.status ? normStatus(req.query.status) : null;
@@ -279,6 +307,7 @@ app.put('/api/visits/:id', asyncRoute(async (req, res) => {
     toNullableTimestamp(d.visitCompletedTime),// $27
     toNullableTimestamp(d.uploadedAt),        // $28
     JSON.stringify(d),                        // $29
+    toNullableText(d.invoiceUid),             // $30
   ];
 
   const sql = `
@@ -290,7 +319,7 @@ app.put('/api/visits/:id', asyncRoute(async (req, res) => {
       skylift_parking, overhead_cable,
       phase, upstairs_db, system_type, inverter_location, cable_routing,
       risk_level, visit_start_time, visit_completed_time, uploaded_at,
-      form_data, created_at, updated_at
+      form_data, invoice_uid, created_at, updated_at
     ) VALUES (
       $1, $2, $3,
       $4, $5, $6, $7, $8, $9,
@@ -299,7 +328,7 @@ app.put('/api/visits/:id', asyncRoute(async (req, res) => {
       $18, $19,
       $20, $21, $22, $23, $24,
       $25, $26, $27, $28,
-      $29::jsonb, NOW(), NOW()
+      $29::jsonb, $30, NOW(), NOW()
     )
     ON CONFLICT (id) DO UPDATE SET
       status = EXCLUDED.status,
@@ -330,6 +359,7 @@ app.put('/api/visits/:id', asyncRoute(async (req, res) => {
       visit_completed_time = EXCLUDED.visit_completed_time,
       uploaded_at = EXCLUDED.uploaded_at,
       form_data = EXCLUDED.form_data,
+      invoice_uid = COALESCE(EXCLUDED.invoice_uid, site_visits.invoice_uid),
       updated_at = NOW()
     RETURNING
       id, status, app_version, risk_level, form_data, created_at, updated_at,

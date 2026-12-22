@@ -200,8 +200,13 @@ label.field.missing input,label.field.missing select,label.field.missing textare
 <form id="surveyForm" class="hidden">
   <input type="hidden" name="visitStartTime">
   <input type="hidden" name="visitCompletedTime">
+  <input type="hidden" name="invoiceUid">
+  <input type="hidden" name="invoiceNumber">
+  <input type="hidden" name="invoiceAgent">
+  <input type="hidden" name="invoiceCheck">
   <div id="step1" class="screen step">
     <div class="page-title"><div><h2>Customer</h2><p>客户与现场基本资料</p></div><div class="step-count">1 / 6</div></div>
+    <div class="note hidden" id="invoiceBanner" style="margin-bottom:12px"></div>
     <div class="card">
       <div class="grid two">
         <label class="field req">Customer Name / 客户姓名<input name="customerName" required></label>
@@ -450,6 +455,32 @@ const summaryGroups=[
 ];
 const labels={reportNo:'Report No. / 报告编号',customerName:'Customer Name / 客户姓名',phone:'Phone / 电话',salesperson:'Salesperson / 销售人员',visitDate:'Visit Date / 日期',address:'Address / 地址',propertyType:'Property Type / 物业类型',storeys:'Storeys / 楼层数',tnbBill:'Avg. Monthly Bill (RM) / 平均电费',tnbAccount:'TNB Account No. / TNB账号',roofType:'Roof Type / 屋顶类型',roofLeak:'Leaking Now / 目前漏水',roofRepaired:'Repaired Before / 维修过',roofReplaced:'Replaced Before / 换过屋顶',roofAge:'Roof Age / 屋龄',obstruction:'Obstruction / 遮挡',roofNotes:'Roof Notes / 屋顶备注',parkingAvailable:'Parking / 停车',skyliftParking:'Skylift Parking / Skylift停放',overheadCable:'Pole Cable Obstruction / 电灯柱电缆阻挡',siteAccessNotes:'Access Notes / 进场备注',phase:'Phase / 相位',upstairsDb:'Upstairs DB / 楼上DB',dbFloors:'DB Box Floor(s) / 电箱楼层',systemType:'System / 系统',stringInverterFloor:'String Inverter Floor / String 逆变器安装楼层',inverterLocation:'Inverter Location / 逆变器位置',cableRouting:'Cable Routing / 走线',electricalNotes:'Electrical Notes / 电气备注',visitStartTime:'Site Visit Start / 开始时间',visitCompletedTime:'Completed Time / 完成时间',visitDuration:'Duration / 用时'};
 
+/* ---------- Invoice link ---------- */
+function showInvoiceBanner(){
+  const box=document.getElementById('invoiceBanner');if(!box)return;
+  const v=n=>String(form.elements[n]?.value||'').trim(),uid=v('invoiceUid'),check=v('invoiceCheck'),agent=v('invoiceAgent'),no=v('invoiceNumber')||uid;
+  const title=!uid?'No invoice linked / 未连接发票':check==='notfound'?`Invoice not found, unconfirmed / 找不到发票: ${uid}`:check==='unchecked'?`Invoice not checked, unconfirmed / 发票未核实: ${uid}`:check==='deleted'?`Invoice (deleted) / 发票已删除: ${no}`:`Invoice / 发票: ${no}`;
+  box.textContent=agent?`${title} · Sales Agent / 销售代理: ${agent}`:title;
+  box.classList.remove('hidden')
+}
+// ?invoice_uid=... (the spelling invouce_uid is accepted too)
+async function openInvoiceLink(){
+  const q=new URLSearchParams(location.search),uid=String(q.get('invoice_uid')||q.get('invouce_uid')||'').trim();
+  if(!uid)return;
+  let out={check:'unchecked'};
+  try{out=await apiFetch('/api/invoice/'+encodeURIComponent(uid))}catch(e){console.error(e)}
+  if(out.visitId){
+    try{
+      const found=await apiFetch('/api/visits/'+encodeURIComponent(out.visitId));
+      if(found.record){const rec={...found.record,status:normStatus(found.record.status)};upsertCachedRecord(rec);await openRecord(rec);return}
+    }catch(e){console.error(e)}
+  }
+  const inv=out.invoice||{};
+  resetForm();
+  setData({...getData(),invoiceUid:uid,invoiceNumber:inv.invoiceNumber||'',invoiceAgent:inv.agentName||'',invoiceCheck:inv.deleted?'deleted':(out.check||'unchecked'),customerName:inv.customerName||'',phone:inv.phone||'',address:inv.address||'',salesperson:inv.agentName||form.elements.salesperson.value});
+  showStep(1)
+}
+
 /* ---------- Navigation ---------- */
 async function showHome(){
   await flushDraft(false);
@@ -601,7 +632,7 @@ function setData(d){
   });
   form.elements.downstairsDb.value='Yes / 有';
   delete form.elements.upstairsDb.dataset.auto;applyPropertyRule();
-  updateSystemRule();updatePhotoReady();updateRisk()
+  updateSystemRule();updatePhotoReady();updateRisk();showInvoiceBanner()
 }
 // FIX: device code prevents two salesmen getting the same number on the same day
 function resetForm(){cleanupPhotos();currentId=uuid();status='draft';setData({salesperson:localStorage.getItem('siteflowSalesperson')||'',visitDate:localDate(),visitStartTime:new Date().toISOString(),visitCompletedTime:''})}
@@ -1354,7 +1385,7 @@ document.querySelectorAll('.task input[type=checkbox]').forEach(c=>c.addEventLis
 document.getElementById('recordSearch').addEventListener('input',drawHomeList);
 document.getElementById('appVersion').textContent=APP_VERSION;
 form.elements.salesperson.addEventListener('change',e=>{const v=e.target.value.trim();if(v)localStorage.setItem('siteflowSalesperson',v)});
-stepbar();renderHome(true);
+stepbar();renderHome(true);openInvoiceLink();
 </script>
 
 </body>
