@@ -185,7 +185,6 @@ label.field.missing input,label.field.missing select,label.field.missing textare
     <div class="eyebrow">PROJECT DEPARTMENT TOOL · 项目部工具</div>
     <h2>Complete photos.<br>Clear site report.</h2>
     <p>Fill in the survey, take every required photo, and generate the PDF report.<br>填写勘察资料，按清单拍齐照片，一键生成PDF报告。</p>
-    <button class="primary-big" id="newVisitBtn">＋ New Site Visit / 新建现场勘察</button>
   </section>
   <div class="dashboard-grid">
     <div class="dash-card"><strong id="draftCount">0</strong><span>Draft / 草稿</span></div>
@@ -499,7 +498,6 @@ function showStep(n){
   stepbar();window.scrollTo({top:0,behavior:'smooth'});saveDraft(false)
 }
 document.getElementById('homeBtn').onclick=showHome;
-document.getElementById('newVisitBtn').onclick=()=>{resetForm();showStep(1)};
 document.getElementById('backBtn').onclick=()=>currentStep===1?showHome():showStep(currentStep-1);
 document.getElementById('nextBtn').onclick=async()=>{
   if(currentStep===6){await saveDraft(true,{immediate:true,force:true});return}
