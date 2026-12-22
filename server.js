@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDb, getDbMode, query } from './db/client.js';
 import { ensureSchema } from './db/migrate.js';
+import { deleteVisitEverywhere, getMirrorStatus, mirrorVisit, startMirror, stopMirror } from './db/mirror.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -132,6 +133,7 @@ app.get('/api/health', asyncRoute(async (req, res) => {
     dbMode: getDbMode(),
     dbTime: result.rows[0]?.now || null,
     schema: 'site_assessment',
+    mainDb: getMirrorStatus(),
   });
 }));
 
@@ -319,6 +321,7 @@ app.put('/api/visits/:id', asyncRoute(async (req, res) => {
   `;
 
   const result = await query(sql, params);
+  mirrorVisit(id);
   res.json({ record: mapVisitRow(result.rows[0]) });
 }));
 
@@ -326,7 +329,7 @@ app.delete('/api/visits/:id', asyncRoute(async (req, res) => {
   const id = toNullableText(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid visit id' });
 
-  const result = await query('DELETE FROM site_assessment.site_visits WHERE id = $1', [id]);
+  const result = await deleteVisitEverywhere(id);
   res.json({ ok: true, deleted: result.rowCount > 0 });
 }));
 
@@ -426,6 +429,7 @@ app.put(
       await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [visitId]);
     }
 
+    mirrorVisit(visitId);
     res.json({ report: mapReportRow(result.rows[0]) });
   })
 );
@@ -553,6 +557,7 @@ app.post('/api/visits/:id/photos', asyncRoute(async (req, res) => {
 
   await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [visitId]);
 
+  mirrorVisit(visitId);
   res.status(201).json({ photo: mapPhotoRow(result.rows[0]) });
 }));
 
@@ -588,6 +593,7 @@ app.put('/api/photos/:photoId/marked', asyncRoute(async (req, res) => {
 
   const photo = mapPhotoRow(result.rows[0]);
   await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [photo.recordId]);
+  mirrorVisit(photo.recordId);
   res.json({ photo });
 }));
 
@@ -646,6 +652,7 @@ app.delete('/api/photos/:photoId', asyncRoute(async (req, res) => {
     await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [
       result.rows[0].visit_id,
     ]);
+    mirrorVisit(result.rows[0].visit_id);
   }
 
   res.json({ ok: true, deleted: result.rowCount > 0 });
@@ -747,6 +754,7 @@ app.put(
       await query('UPDATE site_assessment.site_visits SET updated_at = NOW() WHERE id = $1', [visitId]);
     }
 
+    mirrorVisit(visitId);
     res.json({ report: mapReportRow(result.rows[0]) });
   })
 );
@@ -818,6 +826,7 @@ let server = null;
 
 async function start() {
   await ensureSchema();
+  startMirror();
   server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Eternalgy SiteFlow running on http://localhost:${PORT} (DB mode: ${getDbMode()})`);
   });
@@ -827,6 +836,7 @@ async function shutdown() {
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
+  await stopMirror();
   await closeDb();
   process.exit(0);
 }

@@ -8,6 +8,16 @@ Data is stored in PostgreSQL under the dedicated `site_assessment` schema:
 - `site_assessment.site_visits` — survey records, structured summary fields, risk level, timestamps, and full `form_data` JSONB.
 - `site_assessment.site_visit_photos` — compressed JPEG photos and annotated (`marked`) image binaries (`BYTEA`) linked to `site_visits` with `ON DELETE CASCADE`.
 
+## Second Database (`MAIN_DATABASE_URL`)
+
+When `MAIN_DATABASE_URL` is set, every visit, photo and PDF report is also copied to that database, in the same `site_assessment` schema (created automatically).
+
+- `DATABASE_URL` stays the source of truth; the app only shows data from it.
+- Copying runs in the background. If the main database is down, saving still works and missed records are copied once it is back.
+- On startup and every 5 minutes the two are compared, so records saved before `MAIN_DATABASE_URL` was set are copied too.
+- Deleting a visit deletes it from both. If the main database is down, the delete is refused.
+- `GET /api/health` reports sync state under `mainDb` (`ok`, `pending`, `lastSyncedAt`).
+
 ## Local Development
 
 1. Copy `.env.example` to `.env` and set either `DATABASE_URL` or `PG_PROXY_URL` + `PG_PROXY_DB` + `PG_PROXY_TOKEN`.

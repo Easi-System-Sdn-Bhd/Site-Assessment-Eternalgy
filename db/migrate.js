@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeDb, getDbMode, query } from './client.js';
+import { closeDb, getDbMode, getMainPool, hasMainDb, query } from './client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEMA_PATH = path.join(__dirname, 'schema.sql');
@@ -13,11 +13,11 @@ function splitStatements(sqlText) {
     .filter(Boolean);
 }
 
-export async function ensureSchema() {
+export async function ensureSchema(run = query) {
   const sqlText = fs.readFileSync(SCHEMA_PATH, 'utf8');
   const statements = splitStatements(sqlText);
   for (const stmt of statements) {
-    await query(stmt);
+    await run(stmt);
   }
 }
 
@@ -35,6 +35,10 @@ if (isMain) {
          ORDER BY table_name`
       );
       console.log('Verified tables in site_assessment:', verify.rows.map((r) => `${r.table_schema}.${r.table_name}`).join(', '));
+      if (hasMainDb()) {
+        await ensureSchema((sql) => getMainPool().query(sql));
+        console.log('Main database (MAIN_DATABASE_URL) schema is ready.');
+      }
     } catch (err) {
       console.error('Migration failed:', err);
       process.exitCode = 1;

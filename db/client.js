@@ -4,6 +4,7 @@ import pg from 'pg';
 const { Pool } = pg;
 
 let pool = null;
+let mainPool = null;
 
 function resolveDirectConnectionString() {
   return process.env.DATABASE_PRIVATE_URL || process.env.DATABASE_URL || null;
@@ -23,11 +24,11 @@ export function getDbMode() {
   return 'unconfigured';
 }
 
-function resolveSslOption(connectionString) {
+function resolveSslOption(connectionString, host = '') {
   const sslMode = (process.env.PGSSLMODE || '').toLowerCase();
   if (sslMode === 'disable') return false;
 
-  const target = `${connectionString || ''} ${process.env.PGHOST || ''}`.toLowerCase();
+  const target = `${connectionString || ''} ${host}`.toLowerCase();
   if (
     target.includes('.railway.internal') ||
     target.includes('localhost') ||
@@ -45,11 +46,32 @@ function resolveSslOption(connectionString) {
 function getPool() {
   if (pool) return pool;
   const connectionString = resolveDirectConnectionString();
-  const ssl = resolveSslOption(connectionString);
+  const ssl = resolveSslOption(connectionString, process.env.PGHOST || '');
   pool = connectionString
     ? new Pool({ connectionString, ssl, max: 10 })
     : new Pool({ ssl, max: 10 });
   return pool;
+}
+
+/** Second database that receives a copy of every record. Optional. */
+export function hasMainDb() {
+  const url = process.env.MAIN_DATABASE_URL;
+  return Boolean(url) && url !== resolveDirectConnectionString();
+}
+
+export function getMainPool() {
+  if (mainPool) return mainPool;
+  const connectionString = process.env.MAIN_DATABASE_URL;
+  mainPool = new Pool({
+    connectionString,
+    ssl: resolveSslOption(connectionString),
+    max: 3,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 120_000,
+  });
+  // Without a listener, a dropped idle connection would crash the app.
+  mainPool.on('error', (err) => console.error('Main DB idle connection error:', err.message));
+  return mainPool;
 }
 
 async function queryViaProxy(sql, params = []) {
@@ -114,5 +136,9 @@ export async function closeDb() {
   if (pool) {
     await pool.end();
     pool = null;
+  }
+  if (mainPool) {
+    await mainPool.end();
+    mainPool = null;
   }
 }
